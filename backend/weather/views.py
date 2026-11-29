@@ -1,3 +1,144 @@
-from django.shortcuts import render
+import csv
+import io
 
-# Create your views here.
+from django.db.models import Avg, Max, Min
+from django.http import HttpResponse
+from rest_framework import status
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import WeatherData
+from .serializers import FetchWeatherSerializer, WeatherDataSerializer
+from .services import broadcast_weather_created, get_or_fetch_city_weather
+
+
+class WeatherPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+class WeatherListCreateView(APIView):
+    """
+    GET /api/weather/ -> Lista paginada; soporta ?city=...
+    POST /api/weather/ -> Crea un registro validado y emite evento WebSocket.
+    """
+
+    def get(self, request):
+        queryset = WeatherData.objects.all()
+        city = request.query_params.get("city", "").strip()
+        if city:
+            queryset = queryset.filter(city__icontains=city)
+
+        paginator = WeatherPagination()
+        page = paginator.paginate_queryset(queryset, request)
+        serializer = WeatherDataSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+    def post(self, request):
+        serializer = WeatherDataSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        record = serializer.save()
+        broadcast_weather_created(record)
+        return Response(WeatherDataSerializer(record).data, status=status.HTTP_201_CREATED)
+
+
+class WeatherFetchView(APIView):
+    """POST /api/weather/fetch/ -> Consulta/actualiza una o varias ciudades."""
+
+    def post(self, request):
+        serializer = FetchWeatherSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        results = []
+        errors = []
+        for city in serializer.validated_data["cities"]:
+            try:
+                data = get_or_fetch_city_weather(
+                    city=city,
+                    force_refresh=serializer.validated_data["force_refresh"],
+                )
+                results.append(data)
+            except LookupError as exc:
+                errors.append({"city": city, "detail": str(exc)})
+
+        status_code = status.HTTP_200_OK if results else status.HTTP_503_SERVICE_UNAVAILABLE
+        return Response({"results": results, "errors": errors}, status=status_code)
+
+
+class DashboardDataView(APIView):
+    """
+    GET /api/dashboard-data/?city_a=Bogota&city_b=Medellin&limit=20
+    Devuelve resumen, agregados y serie reciente para comparar dos ciudades.
+    """
+
+    def get(self, request):
+        city_a = request.query_params.get("city_a", "").strip()
+        city_b = request.query_params.get("city_b", "").strip()
+        try:
+            limit = max(1, min(int(request.query_params.get("limit", "20")), 200))
+        except ValueError:
+            return Response(
+                {"detail": "El parámetro 'limit' debe ser un número entero."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cities = [c for c in [city_a, city_b] if c]
+        if not cities:
+            cities = list(
+                WeatherData.objects.values_list("city", flat=True).distinct()[:2]
+            )
+
+        comparison = {}
+        for city_name in cities:
+            qs = WeatherData.objects.filter(city__iexact=city_name).order_by("-timestamp", "-id")
+            stats = qs.aggregate(
+                avg_temperature=Avg("temperature"),
+                min_temperature=Min("temperature"),
+                max_temperature=Max("temperature"),
+                avg_humidity=Avg("humidity"),
+                avg_wind_speed=Avg("wind_speed"),
+            )
+            recent_rows = list(
+                qs[:limit].values("id", "city", "temperature", "humidity", "wind_speed", "timestamp")
+            )
+            recent_rows.reverse()  # Orden cronológico ascendente para gráficos de serie de tiempo
+            comparison[city_name] = {
+                "latest": recent_rows[-1] if recent_rows else None,
+                "stats": stats,
+                "series": recent_rows,
+            }
+
+        return Response({"cities": cities, "comparison": comparison})
+
+
+class WeatherExportCSVView(APIView):
+    """GET /api/weather/export/?city=... -> Exporta registros históricos en CSV."""
+
+    def get(self, request):
+        queryset = WeatherData.objects.all()
+        city = request.query_params.get("city", "").strip()
+        if city:
+            queryset = queryset.filter(city__icontains=city)
+
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["id", "city", "temperature", "humidity", "wind_speed", "timestamp"])
+
+        for row in queryset.iterator(chunk_size=500):
+            writer.writerow(
+                [
+                    row.id,
+                    row.city,
+                    row.temperature,
+                    row.humidity,
+                    row.wind_speed,
+                    row.timestamp.isoformat(),
+                ]
+            )
+
+        response = HttpResponse(buffer.getvalue(), content_type="text/csv; charset=utf-8")
+        filename = f"weather_{city.lower().replace(' ', '_')}.csv" if city else "weather_all.csv"
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return response
