@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import WeatherData
+from .services import normalize_city_name, build_city_filter_q
 from .serializers import FetchWeatherSerializer, WeatherDataSerializer
 from .services import broadcast_weather_created, get_or_fetch_city_weather
 
@@ -76,6 +77,7 @@ class DashboardDataView(APIView):
     def get(self, request):
         city_a = request.query_params.get("city_a", "").strip()
         city_b = request.query_params.get("city_b", "").strip()
+
         try:
             limit = max(1, min(int(request.query_params.get("limit", "20")), 200))
         except ValueError:
@@ -92,7 +94,7 @@ class DashboardDataView(APIView):
 
         comparison = {}
         for city_name in cities:
-            qs = WeatherData.objects.filter(city__iexact=city_name).order_by("-timestamp", "-id")
+            qs = WeatherData.objects.filter(build_city_filter_q(city_name)).order_by("-timestamp")
             stats = qs.aggregate(
                 avg_temperature=Avg("temperature"),
                 min_temperature=Min("temperature"),
@@ -117,28 +119,28 @@ class WeatherExportCSVView(APIView):
     """GET /api/weather/export/?city=... -> Exporta registros históricos en CSV."""
 
     def get(self, request):
-        queryset = WeatherData.objects.all()
+        queryset = WeatherData.objects.all().order_by("-timestamp")
         city = request.query_params.get("city", "").strip()
         if city:
-            queryset = queryset.filter(city__icontains=city)
+            queryset = queryset.filter(build_city_filter_q(city))
 
-        buffer = io.StringIO()
-        writer = csv.writer(buffer)
-        writer.writerow(["id", "city", "temperature", "humidity", "wind_speed", "timestamp"])
+        response = HttpResponse(content_type="text/csv; charset=utf-8-sig")
+        response["Content-Disposition"] = 'attachment; filename="weather_history.csv"'
 
-        for row in queryset.iterator(chunk_size=500):
-            writer.writerow(
-                [
-                    row.id,
-                    row.city,
-                    row.temperature,
-                    row.humidity,
-                    row.wind_speed,
-                    row.timestamp.isoformat(),
-                ]
-            )
+        # Escribe UTF-8 BOM para que Excel reconozca tildes (Medellín) correctamente
+        response.write("\ufeff")
 
-        response = HttpResponse(buffer.getvalue(), content_type="text/csv; charset=utf-8")
-        filename = f"weather_{city.lower().replace(' ', '_')}.csv" if city else "weather_all.csv"
-        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        writer = csv.writer(response, delimiter=";")
+        writer.writerow(["id", "Ciudad", "Temperatura", "Humedad", "Vel Viento", "Fecha y hora"])
+
+        for item in queryset.iterator():
+            writer.writerow([
+                item.id,
+                item.city,
+                item.temperature,
+                item.humidity,
+                item.wind_speed,
+                item.timestamp.isoformat(),
+            ])
+
         return response

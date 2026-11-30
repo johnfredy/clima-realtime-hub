@@ -89,7 +89,15 @@ CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
         "CONFIG": {
-            "hosts": [CHANNELS_REDIS_URL],
+            "hosts": [
+                {
+                    "address": CHANNELS_REDIS_URL,
+                    "socket_timeout": None,
+                    "socket_connect_timeout": 5,
+                }
+            ],
+            "capacity": 1500,
+            "expiry": 10,
         },
     }
 }

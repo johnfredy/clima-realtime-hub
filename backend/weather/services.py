@@ -1,7 +1,9 @@
 import logging
 import os
-from typing import Any
+import unicodedata
 
+from django.db.models import Q
+from typing import Any
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.core.cache import cache
@@ -52,7 +54,8 @@ def get_or_fetch_city_weather(city: str, force_refresh: bool = False) -> dict[st
     2. Consulta OpenWeather y persiste en PostgreSQL + Redis + WebSocket.
     3. Ante error o caída externa, hace fallback al último registro en PostgreSQL.
     """
-    clean_city = city.strip()
+    canonical_city = normalize_city_name(city)
+    clean_city = canonical_city.strip()
     cache_key = _cache_key_for_city(clean_city)
     ttl = int(os.environ.get("REDIS_CACHE_TTL_SECONDS", "300"))
 
@@ -130,3 +133,42 @@ def get_or_fetch_city_weather(city: str, force_refresh: bool = False) -> dict[st
     raise LookupError(
         f"No se pudo obtener clima externo ni existen registros previos en DB para '{clean_city}'."
     )
+
+
+def normalize_city_name(city: str) -> str:
+    clean = " ".join(city.strip().split())
+    without_accents = "".join(
+        c for c in unicodedata.normalize("NFD", clean)
+        if unicodedata.category(c) != "Mn"
+    )
+    return without_accents.title()
+
+
+def build_city_filter_q(city: str, field_name: str = "city") -> Q:
+    raw = " ".join(city.strip().split())
+    canonical = normalize_city_name(raw)
+
+    accent_map = {
+        "a": ["a", "á"],
+        "e": ["e", "é"],
+        "i": ["i", "í"],
+        "o": ["o", "ó"],
+        "u": ["u", "ú"],
+    }
+    variants = {raw, canonical}
+    base_lower = canonical.lower()
+    current = {base_lower}
+    for idx, ch in enumerate(base_lower):
+        if ch in accent_map:
+            next_set = set()
+            for item in current:
+                for repl in accent_map[ch]:
+                    next_set.add(item[:idx] + repl + item[idx + 1:])
+            current = next_set
+    variants.update(current)
+
+    q = Q()
+    for v in variants:
+        if v:
+            q |= Q(**{f"{field_name}__iexact": v})
+    return q
