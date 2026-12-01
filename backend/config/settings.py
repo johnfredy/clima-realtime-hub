@@ -113,3 +113,6 @@ USE_I18N = True
 USE_TZ = True
 STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+LLM_MODEL = os.environ.get("LLM_MODEL", "gemini/gemini-3.8-flash").strip()
+LLM_TIMEOUT_SECONDS = int(os.environ.get("LLM_TIMEOUT_SECONDS", "25"))

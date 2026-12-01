@@ -13,6 +13,10 @@ from .services import normalize_city_name, build_city_filter_q
 from .serializers import FetchWeatherSerializer, WeatherDataSerializer
 from .services import broadcast_weather_created, get_or_fetch_city_weather
 
+#LLM
+from .agent_service import run_agent_turn
+from .models import ChatMessage, ChatSession
+
 
 class WeatherPagination(PageNumberPagination):
     page_size = 10
@@ -144,3 +148,98 @@ class WeatherExportCSVView(APIView):
             ])
 
         return response
+
+
+class ChatSessionListCreateView(APIView):
+    def get(self, request):
+        sessions = ChatSession.objects.all()[:30]
+        data = [
+            {
+                "id": s.id,
+                "title": s.title,
+                "created_at": s.created_at.isoformat(),
+                "updated_at": s.updated_at.isoformat(),
+            }
+            for s in sessions
+        ]
+        return Response({"results": data})
+
+    def post(self, request):
+        title = (request.data.get("title") or "Nueva consulta climática").strip()[:160]
+        session = ChatSession.objects.create(title=title or "Nueva consulta climática")
+        return Response(
+            {
+                "id": session.id,
+                "title": session.title,
+                "created_at": session.created_at.isoformat(),
+                "updated_at": session.updated_at.isoformat(),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ChatSessionDetailView(APIView):
+    def get(self, request, session_id: int):
+        try:
+            session = ChatSession.objects.prefetch_related("messages__tool_runs").get(id=session_id)
+        except ChatSession.DoesNotExist:
+            return Response({"detail": "Sesión de chat no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+
+        messages_data = []
+        for m in session.messages.all():
+            runs_data = [
+                {
+                    "id": tr.id,
+                    "tool_name": tr.tool_name,
+                    "arguments": tr.arguments_json,
+                    "result_summary": tr.result_summary_json,
+                    "status": tr.status,
+                    "error_message": tr.error_message,
+                }
+                for tr in m.tool_runs.all()
+            ]
+            messages_data.append(
+                {
+                    "id": m.id,
+                    "role": m.role,
+                    "content": m.content,
+                    "status": m.status,
+                    "created_at": m.created_at.isoformat(),
+                    "tool_runs": runs_data,
+                }
+            )
+
+        return Response(
+            {
+                "id": session.id,
+                "title": session.title,
+                "created_at": session.created_at.isoformat(),
+                "updated_at": session.updated_at.isoformat(),
+                "messages": messages_data,
+            }
+        )
+
+
+class ChatAskView(APIView):
+    def post(self, request):
+        prompt = (request.data.get("message") or "").strip()
+        if not prompt:
+            return Response(
+                {"detail": "El campo 'message' es obligatorio."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        session_id = request.data.get("session_id")
+        if session_id is not None:
+            try:
+                session = ChatSession.objects.get(id=int(session_id))
+            except (ValueError, TypeError, ChatSession.DoesNotExist):
+                return Response(
+                    {"detail": "Sesión de chat inválida o inexistente."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+        else:
+            session = ChatSession.objects.create(title=prompt[:80])
+
+        result = run_agent_turn(session=session, user_prompt=prompt)
+        return Response(result, status=status.HTTP_200_OK)

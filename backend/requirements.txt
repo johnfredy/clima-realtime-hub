@@ -8,3 +8,6 @@ redis>=5.0
 requests>=2.32
 django-cors-headers>=4.4
 python-dotenv>=1.0
+#LLM
+litellm>=1.50
+pydantic>=2.7
