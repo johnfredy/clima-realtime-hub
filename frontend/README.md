@@ -1,6 +1,19 @@
-cd ../frontend
+Arquitectura 
 
-npm create vite@latest . -- --template react-ts
+frontend/src/
+├── types/
+│   └── weather.ts
+├── services/
+│   └── weatherApi.ts
+├── hooks/
+│   └── useWeatherWebSocket.ts
+├── components/
+│   ├── CityComparisonCards.tsx
+│   ├── WeatherCharts.tsx
+│   └── WeatherHistoryTable.tsx
+├── App.tsx
+└── main.tsx
+
 # React + TypeScript + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
